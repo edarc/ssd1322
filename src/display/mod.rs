@@ -1,28 +1,22 @@
 //! The main API to the display driver. It provides a builder API to configure the display, and
 //! methods for obtaining `Region` instances which can be used to write image data to the display.
 
-// This has to be here in order to be usable by mods declared afterwards.
-#[cfg(test)]
-#[macro_use]
-pub mod testing {
-    macro_rules! send {
-        ([$($d:tt),*]) => {Sent::Data(vec![$($d,)*])};
-        ($c:tt) => {Sent::Cmd($c)};
-    }
-    macro_rules! sends {
-        ($($e:tt),*) => {&[$(send!($e),)*]};
-    }
-}
-
 pub mod overscanned_region;
 pub mod region;
 
-use crate::command::consts::*;
-use crate::command::*;
-use crate::config::{Config, PersistentConfig};
-use crate::display::overscanned_region::OverscannedRegion;
-use crate::display::region::Region;
-use crate::interface;
+use crate::{
+    command::consts::*, command::*, config::Config, display::overscanned_region::OverscannedRegion,
+    display::region::Region,
+};
+#[cfg(feature = "async")]
+use crate::{
+    config::ConfigAsync, display::overscanned_region::OverscannedRegionAsync,
+    display::region::RegionAsync,
+};
+
+#[cfg(feature = "async")]
+use display_interface::AsyncWriteOnlyDataCommand;
+use display_interface::{DisplayError, WriteOnlyDataCommand};
 
 /// A pixel coordinate pair of `column` and `row`. `column` must be in the range [0,
 /// `consts::PIXEL_COL_MAX`], and `row` must be in the range [0, `consts::PIXEL_ROW_MAX`].
@@ -30,19 +24,39 @@ use crate::interface;
 pub struct PixelCoord(pub i16, pub i16);
 
 /// A driver for an SSD1322 display.
+#[maybe_async_cfg::maybe(
+    sync(keep_self),
+    async(
+        feature = "async",
+        idents(WriteOnlyDataCommand(async = "AsyncWriteOnlyDataCommand"))
+    )
+)]
 pub struct Display<DI>
 where
-    DI: interface::DisplayInterface,
+    DI: WriteOnlyDataCommand,
 {
     iface: DI,
     display_size: PixelCoord,
     display_offset: PixelCoord,
-    persistent_config: Option<PersistentConfig>,
 }
 
+#[maybe_async_cfg::maybe(
+    sync(keep_self),
+    async(
+        feature = "async",
+        idents(
+            Config,
+            Command,
+            BufCommand,
+            Region,
+            OverscannedRegion,
+            WriteOnlyDataCommand(async = "AsyncWriteOnlyDataCommand"),
+        )
+    )
+)]
 impl<DI> Display<DI>
 where
-    DI: interface::DisplayInterface,
+    DI: WriteOnlyDataCommand,
 {
     /// Construct a new display driver for a display with viewable dimensions `display_size`, which
     /// is connected to the interface `iface`.
@@ -71,42 +85,52 @@ where
             iface: iface,
             display_size: display_size,
             display_offset: display_offset,
-            persistent_config: None,
         }
     }
 
     /// Initialize the display with a config message.
-    pub fn init(&mut self, config: Config) -> Result<(), CommandError<DI::Error>> {
-        self.sleep(true)?;
-        Command::SetDisplayMode(DisplayMode::BlankDark).send(&mut self.iface)?;
-        config.send(&mut self.iface)?;
-        self.persistent_config = Some(config.persistent_config);
-        Command::SetMuxRatio(self.display_size.1 as u8).send(&mut self.iface)?;
-        Command::SetDisplayOffset(self.display_offset.1 as u8).send(&mut self.iface)?;
-        Command::SetStartLine(0).send(&mut self.iface)?;
-        self.persistent_config.as_ref().unwrap().send(
-            &mut self.iface,
-            IncrementAxis::Horizontal,
-            ColumnRemap::Forward,
-            NibbleRemap::Forward,
-        )?;
-        self.sleep(false)?;
-        Command::SetDisplayMode(DisplayMode::Normal).send(&mut self.iface)
+    pub async fn init(&mut self, config: Config) -> Result<(), CommandError<DisplayError>> {
+        self.sleep(true).await?;
+        Command::SetDisplayMode(DisplayMode::BlankDark)
+            .send(&mut self.iface)
+            .await?;
+        Command::SetDefaultGrayScaleTable
+            .send(&mut self.iface)
+            .await?;
+        config.send(&mut self.iface).await?;
+        Command::SetMuxRatio(self.display_size.1 as u8)
+            .send(&mut self.iface)
+            .await?;
+        Command::SetDisplayOffset(self.display_offset.1 as u8)
+            .send(&mut self.iface)
+            .await?;
+        Command::SetStartLine(0).send(&mut self.iface).await?;
+        self.sleep(false).await?;
+        Command::SetDisplayMode(DisplayMode::Normal)
+            .send(&mut self.iface)
+            .await
     }
 
     /// Control sleep mode.
-    pub fn sleep(&mut self, enabled: bool) -> Result<(), CommandError<DI::Error>> {
-        Command::SetSleepMode(enabled).send(&mut self.iface)
+    pub async fn sleep(&mut self, enabled: bool) -> Result<(), CommandError<DisplayError>> {
+        Command::SetSleepMode(enabled).send(&mut self.iface).await
     }
 
     /// Control the master contrast.
-    pub fn contrast(&mut self, contrast: u8) -> Result<(), CommandError<DI::Error>> {
-        Command::SetMasterContrast(contrast).send(&mut self.iface)
+    pub async fn contrast(&mut self, contrast: u8) -> Result<(), CommandError<DisplayError>> {
+        Command::SetMasterContrast(contrast)
+            .send(&mut self.iface)
+            .await
     }
 
     /// Set the display brightness look-up table.
-    pub fn gray_scale_table(&mut self, table: &[u8]) -> Result<(), CommandError<DI::Error>> {
-        BufCommand::SetGrayScaleTable(table).send(&mut self.iface)
+    pub async fn gray_scale_table(
+        &mut self,
+        table: &[u8],
+    ) -> Result<(), CommandError<DisplayError>> {
+        BufCommand::SetGrayScaleTable(table)
+            .send(&mut self.iface)
+            .await
     }
 
     /// Set the vertical pan.
@@ -114,8 +138,8 @@ where
     /// This uses the `Command::SetStartLine` feature to shift the display RAM row addresses
     /// relative to the active set of COM lines, allowing any display-height-sized window of the
     /// entire 128 rows of display RAM to be made visible.
-    pub fn vertical_pan(&mut self, offset: u8) -> Result<(), CommandError<DI::Error>> {
-        Command::SetStartLine(offset).send(&mut self.iface)
+    pub async fn vertical_pan(&mut self, offset: u8) -> Result<(), CommandError<DisplayError>> {
+        Command::SetStartLine(offset).send(&mut self.iface).await
     }
 
     /// Construct a rectangular region onto which to draw image data.
@@ -131,7 +155,7 @@ where
         &'di mut self,
         upper_left: PixelCoord,
         lower_right: PixelCoord,
-    ) -> Result<Region<'di, DI>, CommandError<DI::Error>> {
+    ) -> Result<Region<'di, DI>, CommandError<DisplayError>> {
         // The row fields are bounds-checked against the chip's maximum supported row rather than
         // the display size, because the display supports vertical scrolling by adding an offset to
         // the memory address that corresponds to row 0 (`SetStartLine` command). This feature
@@ -178,7 +202,7 @@ where
         &'di mut self,
         upper_left: PixelCoord,
         lower_right: PixelCoord,
-    ) -> Result<OverscannedRegion<'di, DI>, CommandError<DI::Error>> {
+    ) -> Result<OverscannedRegion<'di, DI>, CommandError<DisplayError>> {
         if false
             || upper_left.0 >= lower_right.0
             || upper_left.1 >= lower_right.1
@@ -201,7 +225,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{PixelCoord as Px, *};
-    use interface::test_spy::{Sent, TestSpyInterface};
+    use crate::sends;
+    use crate::testing::TestSpyInterface;
 
     #[test]
     fn init_defaults() {
@@ -213,10 +238,11 @@ mod tests {
         di.check_multi(sends!(
             0xAE, // sleep enable
             0xA4, // display blank
+            0xB9, // default grayscale table
+            0xA0, [0b00010100, 0b00010001], // remapping
             0xCA, [63], // mux ratio 64 lines
             0xA2, [0], // display offset 0
             0xA1, [0], // start line 0
-            0xA0, [0b00010100, 0b00010001], // remapping
             0xAF, // sleep disable
             0xA6 // display normal
         ));
@@ -239,6 +265,8 @@ mod tests {
         di.check_multi(sends!(
             0xAE, // sleep enable
             0xA4, // display blank
+            0xB9, // default grayscale table
+            0xA0, [0b00010100, 0b00010001], // remapping
             0xB1, [0xE2], // phase lengths
             0xC1, [160], // contrast current
             0xB3, [0x70], // clock
@@ -249,7 +277,6 @@ mod tests {
             0xCA, [127], // mux ratio 128 lines
             0xA2, [0], // display offset 0
             0xA1, [0], // start line 0
-            0xA0, [0b00010100, 0b00010001], // remapping
             0xAF, // sleep disable
             0xA6 // display normal
         ));
@@ -265,10 +292,11 @@ mod tests {
         di.check_multi(sends!(
             0xAE, // sleep enable
             0xA4, // display blank
+            0xB9, // default grayscale table
+            0xA0, [0b00010100, 0b00010001], // remapping
             0xCA, [63], // mux ratio 64 lines
             0xA2, [32], // display offset 32
             0xA1, [0], // start line 0
-            0xA0, [0b00010100, 0b00010001], // remapping
             0xAF, // sleep disable
             0xA6 // display normal
         ));

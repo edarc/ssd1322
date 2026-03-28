@@ -14,13 +14,13 @@ exclude = [
 ]
 
 [dependencies]
-embedded-hal = "0.2"
-nb = "0.1"
+display-interface = { git = "https://github.com/therealprof/display-interface.git", commit = "9b915f93e8665f56b47f11d4fe28c92c1db514bb" } # 0.5
+maybe-async-cfg = "0.2"
 
 [dependencies.itertools]
 version = "0.7"
 default-features = false
 
 [features]
-default = ["std"]
-std = []
+default = ["async"]
+async = []
